@@ -6344,6 +6344,18 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .map_or(0, |e| e.space_id)
     }
 
+    pub fn space_handle_with(
+        &self,
+        space_id: u64,
+        mut matches: impl FnMut(u32, u32) -> bool,
+    ) -> Option<(u32, u32)> {
+        self.spaces
+            .iter()
+            .flatten()
+            .find(|entry| entry.space_id == space_id && matches(entry.client, entry.handle))
+            .map(|entry| (entry.client, entry.handle))
+    }
+
     /// Returns the monotonic default VA-space identity (`Entry::default_space_id`) for Device
     /// `(client, device)`, or `0` if not found.
     pub fn device_default_space_id(&self, client: u32, device: u32) -> u64 {
@@ -6530,6 +6542,19 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
     pub fn page_directory(&self, client: u32, handle: u32) -> Option<PageDir> {
         self.space_directory(client, handle)
     }
+    pub fn page_directory_in_use(&self, space_id: u64, address: u64, sysmem: bool) -> bool {
+        self.spaces.iter().flatten().any(|entry| {
+            entry.space_id == space_id
+                && entry
+                    .directory
+                    .is_some_and(|dir| dir.sysmem == sysmem && dir.address == address)
+        })
+    }
+    pub fn system_root_in_use(&self, space_id: u64, gpu: u32, address: u64) -> bool {
+        self.page_directory_in_use(space_id, address, true)
+            || self.channels.system_root_in_use(gpu, address)
+    }
+
     /// Records (or with `None` forgets) the page directory of an externally owned
     /// address space across every live handle sharing its `space_id`: what
     /// `gvaspaceExternalRootDirCommit` `_nv034568rm` and
