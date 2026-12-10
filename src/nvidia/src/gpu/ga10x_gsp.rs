@@ -2374,6 +2374,38 @@ pub const fn jt_sbios_caps_enabled(jt_caps: u32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ga10x_events_take_msix_then_msi_then_intx() {
+        // GA100 (81:00.0) has only MSI-X (Count=6): an MSI-only request gives -EINVAL ("events off"), so the
+        // non-stall events never arm. Stock takes every MSI-X line up to NV_RM_MAX_MSIX_LINES (8), then MSI,
+        // then INTx (OGKM nv.c nv_start_device, nv-msi.c nv_init_msix [A]).
+        let glue = include_str!("../../kernel/ga10x_events.rs");
+        for pci in ["g.pci", "pci"] {
+            assert!(glue.contains(&std::format!(
+                "nv_rs_irq_prepare({pci}, MSIX | MSI | INTX, 8, &GA10X_OPS"
+            )));
+        }
+        let (_, top) = glue
+            .split_once("unsafe extern \"C\" fn ga10x_top(")
+            .unwrap();
+        let (top, _) = top.split_once("\n}").unwrap();
+        for spin in ["AtomicBool", "compare_exchange", "spin_loop"] {
+            assert!(!top.contains(spin));
+        }
+
+        // Serialize vectors in the IRQ adapter so forced IRQ threads get priority inheritance on RT.
+        let adapter = include_str!("../../../../kernel-open/nvidia/irq_adapter.c");
+        let (_, top) = adapter
+            .split_once("static irqreturn_t nv_rs_irq_top(")
+            .unwrap();
+        let (top, _) = top.split_once("\n}").unwrap();
+        let (before, after) = top
+            .split_once("owner->ops.top(owner->context, v->index)")
+            .unwrap();
+        assert!(before.contains("spin_lock_irqsave(&owner->top_lock, flags);"));
+        assert!(after.contains("spin_unlock_irqrestore(&owner->top_lock, flags);"));
+    }
+
     extern crate std;
     use super::*;
     use std::vec;
