@@ -1653,6 +1653,8 @@ impl Ga10xGpu {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
+        // GSP boot succeeded and the existing owner has obtained these facts.
+        unsafe { (*self.gsp).observe_startup(&pci, &info) };
         let ga100 = self.boot_id().profile().is_some_and(|p| {
             p.family == nv_rs_core::gpu::chip_arch::ArchFamily::Ampere && p.boot42_impl == 0
         });
