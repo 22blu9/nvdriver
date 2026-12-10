@@ -1,22 +1,39 @@
 ROOT := $(abspath ../..)
+# Bind fixed kernel-open/nvidia and target/codegen outputs to their canonical
+# receipt directory so command-line or environment overrides cannot decouple
+# outputs from the receipts that track their configuration.
+override RUST_RECEIPT_DIR := $(ROOT)/target/build-product
+override RUST_BUILD_PRODUCT_RECEIPT := $(RUST_RECEIPT_DIR)/config.json
+override RUST_CALL_PADDING_RECEIPT := $(RUST_RECEIPT_DIR)/call-padding.txt
+override RUST_FLAGS_RECEIPT := $(RUST_RECEIPT_DIR)/rust-flags.txt
+override RUST_BINUTILS_RECEIPT := $(RUST_RECEIPT_DIR)/binutils.txt
 include $(ROOT)/utils.mk
-NM ?= nm
 RUST_COMMON := $(filter-out --crate-type=lib --emit=obj,$(RUST_KERNEL_FLAGS)) -C embed-bitcode=yes $(RUST_KERNEL_EXTRA_FLAGS)
 OUT := $(ROOT)/kernel-open/nvidia
+RLIB_DIR := $(RUST_KERNEL_RLIB_DIR)
 ABI_SRC := $(ROOT)/src/common/abi/src/lib.rs
 CORE_SRC := $(shell find src -name '*.rs' -o -name '*.bin')
 KERNEL_SRC := $(shell find kernel -name '*.rs')
 # The final Rust object must pass both the linker and objcopy before a later
 # build can reuse it.
 .DELETE_ON_ERROR:
-.PHONY: all clean
+.PHONY: all rlibs clean
 all: $(OUT)/nv-rust.o_binary
-$(OUT)/libnv_rs_abi.rlib: $(ABI_SRC) Makefile $(ROOT)/utils.mk
-	$(RUSTC) $(RUST_COMMON) --crate-name nv_rs_abi --crate-type=rlib $< -o $@
-$(OUT)/libnv_rs_core.rlib: src/lib.rs $(CORE_SRC) $(OUT)/libnv_rs_abi.rlib Makefile
-	$(RUSTC) $(RUST_COMMON) --crate-name nv_rs_core --crate-type=rlib $< --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib -o $@
-$(OUT)/libnv_rs_kernel.a: kernel/lib.rs $(KERNEL_SRC) $(OUT)/libnv_rs_core.rlib $(OUT)/libnv_rs_abi.rlib $(ROOT)/rust-toolchain.toml
-	$(RUSTC) $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_kernel $< --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $@
+rlibs: $(RLIB_DIR)/libnv_rs_abi.rlib $(RLIB_DIR)/libnv_rs_core.rlib
+$(RLIB_DIR)/libnv_rs_abi.rlib: $(ABI_SRC) Makefile $(ROOT)/utils.mk
+	@mkdir -p $(RLIB_DIR); \
+	tmp="$@.tmp.$$$$"; \
+	"$(RUSTC)" $(RUST_COMMON) --crate-name nv_rs_abi --crate-type=rlib $< -o "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
+$(RLIB_DIR)/libnv_rs_core.rlib: src/lib.rs $(CORE_SRC) $(RLIB_DIR)/libnv_rs_abi.rlib Makefile
+	@mkdir -p $(RLIB_DIR); \
+	tmp="$@.tmp.$$$$"; \
+	"$(RUSTC)" $(RUST_COMMON) --crate-name nv_rs_core --crate-type=rlib $< --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib -o "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
+$(OUT)/libnv_rs_abi.rlib: $(RLIB_DIR)/libnv_rs_abi.rlib
+	@tmp="$@.tmp.$$$$"; cp "$<" "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
+$(OUT)/libnv_rs_core.rlib: $(RLIB_DIR)/libnv_rs_core.rlib
+	@tmp="$@.tmp.$$$$"; cp "$<" "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
+$(OUT)/libnv_rs_kernel.a: kernel/lib.rs $(KERNEL_SRC) $(RLIB_DIR)/libnv_rs_core.rlib $(RLIB_DIR)/libnv_rs_abi.rlib $(ROOT)/rust-toolchain.toml
+	"$(RUSTC)" $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_kernel $< --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o $@
 # Keep precompiled compiler_builtins strlen out of the kernel link: it was not
 # compiled with this kernel's return-thunk/IBT flags. Linux exports strlen.
 $(OUT)/libnv_rs_kernel.kernel.a: $(OUT)/libnv_rs_kernel.a $(ROOT)/tools/prepare_kernel_archive.py Makefile
@@ -29,21 +46,36 @@ $(OUT)/nv-rust.o_binary: $(OUT)/libnv_rs_kernel.kernel.a
 	$(OBJCOPY) $(OBJCOPY_STRIP_FLAGS) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $@
 clean:
 	$(RM) $(OUT)/libnv_rs_kernel.kernel.a $(OUT)/libnv_rs_kernel.a $(OUT)/nv-rust.o_binary $(OUT)/libnv_rs_abi.rlib $(OUT)/libnv_rs_core.rlib
+	$(RM) -r $(ROOT)/target/kernel-rlib
 
+AUDIT_DIR := $(ROOT)/target/codegen
+AUDIT_CFG_DIR := $(AUDIT_DIR)/$(RUST_CONFIG_KEY)-$(RUST_BINUTILS_KEY)
 .PHONY: audit-codegen
-audit-codegen: $(OUT)/libnv_rs_core.rlib $(OUT)/libnv_rs_abi.rlib
-	@mkdir -p $(ROOT)/target/codegen
-	$(RUSTC) $(RUST_COMMON) --cfg 'feature="codegen_audit"' --crate-type=staticlib -C lto=fat --crate-name nv_rs_codegen_audit kernel/lib.rs --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $(ROOT)/target/codegen/audit-rustc.a
-	python3 $(ROOT)/tools/prepare_kernel_archive.py $(ROOT)/target/codegen/audit-rustc.a $(ROOT)/target/codegen/audit.a --ar "$(AR)" --nm "$(NM)"
-	$(LD) -r --gc-sections --whole-archive $(ROOT)/target/codegen/audit.a --no-whole-archive $(foreach name,SMALL_VM_PREPARE SMALL_VM_FREEZE SMALL_VM_CLOSE NATIVE_POPULATE VRAM_PREPARE VRAM_CLOSE VRAM_CREATE VRAM_ALLOCATE VRAM_MAP VRAM_COPY VRAM_UNMAP VRAM_RELEASE VRAM_READ VRAM_READ_LOCKED VRAM_COPY_LOCKED FIRMWARE_UNPACK FIRMWARE_CLOSE NATIVE_WPR_POLICY_READ NATIVE_WPR_POLICY_CLOSE NATIVE_WPR_GATHER COLD_PCI_IRQ_POLICY GV100_STALL_PROGRAM GV100_NONSTALL_SERVICE GV100_TIMER_ACK GV100_FIFO_DEADLINE GV100_FIFO_NAMESPACE GV100_FIFO_PTIMER GV100_FIFO_ROTATION GV100_FIFO_WEIGHTED GV100_RUNLIST_PREEMPT GV100_FIFO_SWITCH GV100_FIFO_CONTEXT GV100_FIFO_CONTEXT_WRAPPER GV100_FIFO_LPWR GV100_PMU_MUTEX_ACQUIRE GV100_PMU_MUTEX_RELEASE GV100_LPWR_ENGINE GV100_PMU_COMMAND_MEMORY GV100_PMU_INIT GV100_PMU_WAIT GV100_PMU_STARTUP GV100_PMU_STAGE_COMMAND GV100_PMU_PUBLISH_COMMAND GV100_PMU_SUBMIT_COMMAND GV100_PMU_SUBMIT_SYNC GV100_PMU_STALL_SCOPE GV100_PMU_DEFERRED GV100_PMU_DEFERRED_WORKER GV100_STALL_PENDING GV100_ENGINE_DISCOVER GV100_STALL_FROM_FIFO LSF_IMAGE_PREPARE LSF_IMAGE_CLOSE LSF_ENTRY_HEADERS LSF_BOOT_DESCRIPTOR SHARED_BAR2_PREPARE SHARED_BAR2_CLOSE SHARED_BAR2_FREEZE SHARED_BAR2_BIND SHARED_BAR2_RETIRE SHARED_BAR2_REFERENCE SHARED_BAR2_INSERT SHARED_BAR2_REMOVE FAULT_PREPARE_DEFAULT FAULT_CLOSE FAULT_RETIRE DEVICE_SOFTWARE_PREPARE TIMEOUT_FIELDS TIMEOUT_COMMIT TIMEOUT_INTERNAL_COMMIT REGISTRY_DWORD_BASE REGISTRY_DWORD_COMPLETE QMD CONSTANTS PUSHBUFFER,-u NV_RS_AUDIT_$(name)) -o $(ROOT)/target/codegen/audit.o
-	$(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $(ROOT)/target/codegen/audit.o
+audit-codegen: $(AUDIT_CFG_DIR)/audit.o
+	@if ! cmp -s "$<" "$(AUDIT_DIR)/audit.o" 2>/dev/null; then \
+		tmp="$(AUDIT_DIR)/audit.o.tmp.$$$$"; \
+		cp "$<" "$$tmp" && mv -f "$$tmp" "$(AUDIT_DIR)/audit.o" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }; \
+	fi
+$(AUDIT_CFG_DIR)/audit-rustc.a: kernel/lib.rs $(KERNEL_SRC) $(RLIB_DIR)/libnv_rs_core.rlib $(RLIB_DIR)/libnv_rs_abi.rlib $(ROOT)/rust-toolchain.toml Makefile $(ROOT)/utils.mk
+	@mkdir -p $(AUDIT_CFG_DIR)
+	@tmp="$@.tmp.$$$$"; \
+	"$(RUSTC)" $(RUST_COMMON) --cfg 'feature="codegen_audit"' --crate-type=staticlib -C lto=fat --crate-name nv_rs_codegen_audit $< --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o "$$tmp" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
+$(AUDIT_CFG_DIR)/audit.a: $(AUDIT_CFG_DIR)/audit-rustc.a $(ROOT)/tools/prepare_kernel_archive.py Makefile
+	@tmp="$@.tmp.$$$$"; \
+	python3 $(ROOT)/tools/prepare_kernel_archive.py $< "$$tmp" --ar "$(AR)" --nm "$(NM)" && mv -f "$$tmp" "$@" || { rc=$$?; rm -f "$$tmp"; exit $$rc; }
+$(AUDIT_CFG_DIR)/audit.o: $(AUDIT_CFG_DIR)/audit.a Makefile
+	@tmp="$@.tmp.$$$$"; \
+	$(LD) -r --gc-sections --whole-archive $< --no-whole-archive $(foreach name,SMALL_VM_PREPARE SMALL_VM_FREEZE SMALL_VM_CLOSE NATIVE_POPULATE VRAM_PREPARE VRAM_CLOSE VRAM_CREATE VRAM_ALLOCATE VRAM_MAP VRAM_COPY VRAM_UNMAP VRAM_RELEASE VRAM_READ VRAM_READ_LOCKED VRAM_COPY_LOCKED FIRMWARE_UNPACK FIRMWARE_CLOSE NATIVE_WPR_POLICY_READ NATIVE_WPR_POLICY_CLOSE NATIVE_WPR_GATHER COLD_PCI_IRQ_POLICY GV100_STALL_PROGRAM GV100_NONSTALL_SERVICE GV100_TIMER_ACK GV100_FIFO_DEADLINE GV100_FIFO_NAMESPACE GV100_FIFO_PTIMER GV100_FIFO_ROTATION GV100_FIFO_WEIGHTED GV100_RUNLIST_PREEMPT GV100_FIFO_SWITCH GV100_FIFO_CONTEXT GV100_FIFO_CONTEXT_WRAPPER GV100_FIFO_LPWR GV100_PMU_MUTEX_ACQUIRE GV100_PMU_MUTEX_RELEASE GV100_LPWR_ENGINE GV100_PMU_COMMAND_MEMORY GV100_PMU_INIT GV100_PMU_WAIT GV100_PMU_STARTUP GV100_PMU_STAGE_COMMAND GV100_PMU_PUBLISH_COMMAND GV100_PMU_SUBMIT_COMMAND GV100_PMU_SUBMIT_SYNC GV100_PMU_STALL_SCOPE GV100_PMU_DEFERRED GV100_PMU_DEFERRED_WORKER GV100_STALL_PENDING GV100_ENGINE_DISCOVER GV100_STALL_FROM_FIFO LSF_IMAGE_PREPARE LSF_IMAGE_CLOSE LSF_ENTRY_HEADERS LSF_BOOT_DESCRIPTOR SHARED_BAR2_PREPARE SHARED_BAR2_CLOSE SHARED_BAR2_FREEZE SHARED_BAR2_BIND SHARED_BAR2_RETIRE SHARED_BAR2_REFERENCE SHARED_BAR2_INSERT SHARED_BAR2_REMOVE FAULT_PREPARE_DEFAULT FAULT_CLOSE FAULT_RETIRE DEVICE_SOFTWARE_PREPARE TIMEOUT_FIELDS TIMEOUT_COMMIT TIMEOUT_INTERNAL_COMMIT REGISTRY_DWORD_BASE REGISTRY_DWORD_COMPLETE QMD CONSTANTS PUSHBUFFER,-u NV_RS_AUDIT_$(name)) -o "$$tmp" \
+		&& $(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table "$$tmp" \
+		&& mv -f "$$tmp" "$@" \
+		|| { rc=$$?; rm -f "$$tmp"; exit $$rc; }
 
 # Compile the exact OS-event exercise under production flags, independently of
 # the legacy guest image's memcpy/memset lowering overrides. Never load this object.
 .PHONY: audit-os-event
-audit-os-event: $(OUT)/libnv_rs_core.rlib $(OUT)/libnv_rs_abi.rlib
+audit-os-event: $(RLIB_DIR)/libnv_rs_core.rlib $(RLIB_DIR)/libnv_rs_abi.rlib
 	@mkdir -p $(ROOT)/target/codegen
-	$(RUSTC) $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_os_event_audit $(ROOT)/tests/vm/rust_backing.rs --extern nv_rs_abi=$(OUT)/libnv_rs_abi.rlib --extern nv_rs_core=$(OUT)/libnv_rs_core.rlib -L dependency=$(OUT) -o $(ROOT)/target/codegen/os-event-production-rustc.a
+	"$(RUSTC)" $(RUST_COMMON) --crate-type=staticlib -C lto=fat --crate-name nv_rs_os_event_audit $(ROOT)/tests/vm/rust_backing.rs --extern nv_rs_abi=$(RLIB_DIR)/libnv_rs_abi.rlib --extern nv_rs_core=$(RLIB_DIR)/libnv_rs_core.rlib -L dependency=$(RLIB_DIR) -o $(ROOT)/target/codegen/os-event-production-rustc.a
 	python3 $(ROOT)/tools/prepare_kernel_archive.py $(ROOT)/target/codegen/os-event-production-rustc.a $(ROOT)/target/codegen/os-event-production.a --ar "$(AR)" --nm "$(NM)"
 	$(LD) -r --gc-sections --whole-archive $(ROOT)/target/codegen/os-event-production.a --no-whole-archive -u vm_os_event -o $(ROOT)/target/codegen/os-event-production.o
 	$(OBJCOPY) --remove-section=.llvmbc --remove-section=.llvmcmd --remove-section=.eh_frame --remove-section=.eh_frame_hdr --remove-section=.gcc_except_table $(ROOT)/target/codegen/os-event-production.o
