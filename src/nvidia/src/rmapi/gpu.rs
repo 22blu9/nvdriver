@@ -8118,6 +8118,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     gpu_cacheable: request.gpu_cacheable,
                     kernel_mapped: request.kernel_mapping,
                     shared: false,
+                    pte_kind: get(&reply, 32) as u8,
                 },
                 p2p: 0,
                 duped: false,
@@ -8173,6 +8174,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     gpu_cacheable: false,
                     kernel_mapped: false,
                     shared: false,
+                    pte_kind: 0,
                 },
                 p2p: 0,
                 duped: false,
@@ -9804,6 +9806,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             gpu_cacheable: false,
                             kernel_mapped: false,
                             shared: true,
+                            pte_kind: 0,
                         };
                         let already_held =
                             self.classes.memory.has_backing_ref(gpu_id, shared_backing);
