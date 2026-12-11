@@ -1,0 +1,186 @@
+name: Build gate
+
+# Portable build/test gate for PRs and master. The repository ships no build or
+# test CI today; everything here runs on stock GitHub-hosted Ubuntu runners,
+# without a GPU and without the proprietary analysis artefacts.
+# The gate runs `make check`, `make modules` and the offline python tests, not tools/validate_all.sh.
+#
+# Pull requests only run the gate when a maintainer adds the "ci-gate" label
+# (labeled runs for other labels are filtered out by the job conditions),
+# so the open PRs do not all get red X marks at once. That label check is a
+# job-level `if`, so an unlabelled PR reports these jobs as "skipped" — do not
+# mark them as required checks until the condition is removed and the gate runs
+# unconditionally.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same PR supersedes its run. Every other run gets its own
+  # group (keyed by the commit), so no master run can ever replace another.
+  # A "labeled" event for some unrelated label gets a throwaway group as well:
+  # the group is evaluated before the job conditions, so sharing it would let an
+  # all-skipped run cancel the real gate of that PR.
+  group: build-gate-${{ (github.event.action == 'labeled' && github.event.label.name != 'ci-gate' && github.run_id) || (github.event_name == 'workflow_dispatch' && github.run_id) || (github.event_name == 'pull_request' && github.ref || github.sha) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-fixtures:
+    name: cargo fmt/clippy/lib tests + fixture gates
+    runs-on: ubuntu-24.04
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')) && (github.event.action != 'labeled' || github.event.label.name == 'ci-gate')
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install host tools used by the gates
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils \
+            bc bison flex libelf-dev dwarves zstd kmod
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$pin"
+          rustup toolchain install "$pin" --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+          cargo --version
+          rustfmt --version
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: make check
+        run: make check
+
+  offline-python:
+    name: offline python tests (py${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')) && (github.event.action != 'labeled' || github.event.label.name == 'ci-gate')
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      # The offline suite imports tools/ modules that use PEP 604 unions
+      # (Path | None) at runtime, so it needs Python >= 3.10; 3.12 is what
+      # ubuntu-24.04 ships. Add 3.10 when the floor has to be proven again.
+      matrix:
+        python: ['3.12']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      # Some offline checks compile Rust fixtures, so the matrix needs the
+      # pinned toolchain even though the gate itself is python-only.
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$pin"
+          rustup toolchain install "$pin" --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+      - name: Install python dependencies of the offline checks
+        run: python3 -m pip install --disable-pip-version-check pyyaml
+      - name: unittest discover tests/offline
+        # test_mmio_accesses already fails on master: its fixture still splices
+        # the pre-split impl blocks of rmapi_engine.rs. Tracked in #1293; every
+        # other offline test runs, and the exclusion aborts if it ever stops
+        # matching a test.
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import sys
+          import unittest
+
+          KNOWN_BROKEN = {
+              "test_rmapi_gr_interrupt.GrInterruptServiceTests.test_mmio_accesses",
+          }
+
+          def flatten(suite):
+              for item in suite:
+                  if isinstance(item, unittest.TestSuite):
+                      yield from flatten(item)
+                  else:
+                      yield item
+
+          suite = unittest.defaultTestLoader.discover("tests/offline", pattern="test_*.py")
+          selected = [t for t in flatten(suite) if t.id() not in KNOWN_BROKEN]
+          skipped = sorted(t.id() for t in flatten(suite) if t.id() in KNOWN_BROKEN)
+          for name in KNOWN_BROKEN - set(skipped):
+              print(f"error: exclusion {name} matched no test", file=sys.stderr)
+              sys.exit(2)
+          print(f"running {len(selected)} tests, excluding {len(skipped)} known-broken (#1293)")
+          result = unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(selected))
+          sys.exit(0 if result.wasSuccessful() else 1)
+          PY
+
+  kernel-modules:
+    name: kernel module build (nvidia_rs)
+    runs-on: ubuntu-24.04
+    if: (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci-gate')) && (github.event.action != 'labeled' || github.event.label.name == 'ci-gate')
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install build deps and kernel headers
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential binutils bc bison flex libelf-dev dwarves \
+            zstd kmod linux-headers-generic
+          hdr=$(ls -d /usr/src/linux-headers-*-generic 2>/dev/null | sort -V | tail -1)
+          test -n "$hdr" || { echo "no generic headers found"; ls -d /usr/src/linux-headers-* || true; exit 2; }
+          kv=${hdr##*/linux-headers-}
+          echo "headers: $hdr (kernel $kv)"
+          echo "KERNEL_OUTPUT=$hdr" >> "$GITHUB_ENV"
+          echo "KERNEL_UNAME=$kv" >> "$GITHUB_ENV"
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          pin=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          test -n "$pin"
+          rustup toolchain install "$pin" --profile minimal \
+            --component rustfmt --component clippy --target x86_64-unknown-none
+          rustc --version | grep -q "^rustc $pin" || { echo "unexpected rustc: $(rustc --version)"; exit 2; }
+      - name: make modules
+        run: make modules
+      - name: IBT rule status of this module
+        # make modules runs tools/check_kernel_module.py, which writes this
+        # report. A green job is not IBT coverage when the flag is false.
+        run: |
+          set -euo pipefail
+          ibt=$(python3 -c "import json; print(str(json.load(open('reports/kernel-module-codegen-validation.json'))['ibt_gate_enforced']).lower())")
+          echo "ibt_gate_enforced: $ibt"
+          if [ "$ibt" = true ]; then
+            echo "::notice title=IBT rule::ibt_gate_enforced=true: the IBT data-relocation rule was checked for this module."
+          else
+            echo "::notice title=IBT rule not enforced::ibt_gate_enforced=$ibt: this module check ran WITHOUT the IBT data-relocation rule. make check covers IBT only through checker fixtures, not through this module."
+          fi
+      - name: module metadata
+        run: |
+          set -euo pipefail
+          ko=kernel-open/nvidia_rs.ko
+          modinfo -F name "$ko"
+          vermagic=$(modinfo -F vermagic "$ko")
+          echo "vermagic: $vermagic"
+          built=${vermagic%% *}
+          test "$built" = "$KERNEL_UNAME" || { echo "module built for $built, headers are $KERNEL_UNAME"; exit 2; }
